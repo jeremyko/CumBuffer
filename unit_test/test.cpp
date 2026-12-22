@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 //-----------------------------------------------------------------------------
@@ -850,10 +852,13 @@ TEST(IncreaseBufferAndCopy, CopyData) {
 // randomized operation sequences.
 
 std::vector<char> MakeBytes(size_t len, unsigned seed = 0) {
-    std::vector<char> bytes(len);
+    // push_back instead of bytes[i]: gcc 13 -O3 reports a false-positive
+    // -Wstringop-overflow for the indexed form, which breaks the -Werror build.
+    std::vector<char> bytes;
+    bytes.reserve(len);
     for (size_t i = 0; i < len; ++i) {
         // Include zero and high-bit bytes; do not rely on C-string semantics.
-        bytes[i] = static_cast<char>((i * 37u + seed * 19u) & 0xffu);
+        bytes.push_back(static_cast<char>((i * 37u + seed * 19u) & 0xffu));
     }
     return bytes;
 }
@@ -1360,3 +1365,250 @@ TEST(EdgeCases, GrowToSameCapacityPreservesAllState) {
     EXPECT_EQ(std::string(out, 2), "cd");
 }
 
+//-----------------------------------------------------------------------------
+// GetUnReadDataPtr() must not return one-past-the-end of the storage when
+// cur_read_ == capacity and the unread data starts at index 0.
+TEST(Regression, UnReadDataPtrWhenAllConsumedAtEndThenAppend) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    const char* const storage_begin = buffer.GetUnReadDataPtr(); // read pos is 0
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(10), cumbuffer::OP_RSLT_OK);
+    char second[] = "xyz";
+    ASSERT_EQ(buffer.Append(3, second), cumbuffer::OP_RSLT_OK);
+    // |0123456789|
+    // ------------
+    // |xyz       |
+    // |   w      |
+    // |          r|
+    const char* unread = buffer.GetUnReadDataPtr();
+    ASSERT_EQ(unread - storage_begin, 0) << "pointer is outside of the storage";
+    EXPECT_EQ(std::string(unread, 3), "xyz");
+}
+
+TEST(Regression, UnReadDataPtrWhenConsumeStopsExactlyAtEndOfWrappedData) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    const char* const storage_begin = buffer.GetUnReadDataPtr();
+    char first[] = "abcdefgh";
+    ASSERT_EQ(buffer.Append(8, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(6), cumbuffer::OP_RSLT_OK);
+    char second[] = "12345";
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK); // "gh12"
+    const char* unread = buffer.GetUnReadDataPtr();
+    ASSERT_EQ(unread - storage_begin, 0) << "pointer is outside of the storage";
+    EXPECT_EQ(std::string(unread, 3), "345");
+}
+
+//-----------------------------------------------------------------------------
+// A full buffer whose cursors meet in the middle has no linear free space.
+TEST(Regression, LinearFreeSpaceIsZeroWhenFullInTheMiddle) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(5), cumbuffer::OP_RSLT_OK);
+    char second[] = "12345";
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    // |0123456789|
+    // ------------
+    // |12345fghij|
+    // |     w    |
+    // |     r    |
+    ASSERT_EQ(buffer.GetTotalFreeSpace(), 0u);
+    EXPECT_EQ(buffer.GetLinearFreeSpace(), 0u);
+}
+
+TEST(Regression, DirectWriteGuidedByLinearFreeSpaceKeepsUnreadData) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(5), cumbuffer::OP_RSLT_OK);
+    char second[] = "12345";
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+
+    // Typical recv() pattern: write as much as GetLinearFreeSpace() allows.
+    const size_t writable = static_cast<size_t>(buffer.GetLinearFreeSpace());
+    std::memset(buffer.GetLinearAppendPtr(), '#', writable);
+
+    char out[10] = {};
+    ASSERT_EQ(buffer.PeekData(10, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 10), "fghij12345") << "unread data was overwritten";
+}
+
+//-----------------------------------------------------------------------------
+// GetLinearAppendPtr() moves cur_write_ from the end to 0. Growing the buffer
+// right after that must not leave cur_write_ behind cur_read_.
+TEST(Regression, IncreaseBufferAfterLinearAppendPtrKeepsUnreadData) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+    ASSERT_NE(buffer.GetLinearAppendPtr(), nullptr); // cur_write_ : 10 -> 0
+    ASSERT_TRUE(buffer.IncreaseBufferAndCopyExisting(20));
+
+    char second[] = "XY";
+    ASSERT_EQ(buffer.Append(2, second), cumbuffer::OP_RSLT_OK);
+    char out[8] = {};
+    ASSERT_EQ(buffer.PeekData(8, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 8), "efghijXY");
+}
+
+TEST(Regression, IncreaseEmptyBufferAfterLinearAppendPtrThenAppend) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(10), cumbuffer::OP_RSLT_OK);
+    ASSERT_NE(buffer.GetLinearAppendPtr(), nullptr); // cur_write_ : 10 -> 0
+    ASSERT_TRUE(buffer.IncreaseBufferAndCopyExisting(20));
+
+    char second[] = "12345";
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    char out[5] = {};
+    ASSERT_EQ(buffer.PeekData(5, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 5), "12345");
+}
+
+TEST(Regression, IncreaseEmptyBufferAfterLinearAppendPtrUsesWholeCapacity) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abcdefghij";
+    ASSERT_EQ(buffer.Append(10, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(10), cumbuffer::OP_RSLT_OK);
+    ASSERT_NE(buffer.GetLinearAppendPtr(), nullptr);
+    ASSERT_TRUE(buffer.IncreaseBufferAndCopyExisting(20));
+    ASSERT_EQ(buffer.GetTotalFreeSpace(), 20u);
+
+    auto second = MakeBytes(15, 1);
+    ASSERT_EQ(buffer.Append(second.size(), second.data()), cumbuffer::OP_RSLT_OK);
+    ExpectBufferEquals(buffer, std::deque<char>(second.begin(), second.end()));
+}
+
+//-----------------------------------------------------------------------------
+// A moved-from buffer must not claim that it still holds data: its storage is
+// gone, so PeekData()/GetData() would read through an invalid pointer.
+TEST(Regression, MoveConstructorLeavesSourceEmpty) {
+    CumBuffer source;
+    ASSERT_EQ(source.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = "abcd";
+    ASSERT_EQ(source.Append(4, input), cumbuffer::OP_RSLT_OK);
+
+    CumBuffer target(std::move(source));
+    char out[4] = {};
+    ASSERT_EQ(target.GetData(4, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 4), "abcd");
+
+    ASSERT_EQ(source.GetCumulatedLen(), 0u);
+    EXPECT_EQ(source.GetCapacity(), 0u);
+    EXPECT_EQ(source.PeekData(1, out), cumbuffer::OP_RSLT_NO_DATA);
+    // and it can be initialized again
+    ASSERT_EQ(source.Init(4), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(source.Append(4, input), cumbuffer::OP_RSLT_OK);
+}
+
+TEST(Regression, MoveAssignmentLeavesSourceEmpty) {
+    CumBuffer source;
+    ASSERT_EQ(source.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = "abcd";
+    ASSERT_EQ(source.Append(4, input), cumbuffer::OP_RSLT_OK);
+
+    CumBuffer target;
+    ASSERT_EQ(target.Init(3), cumbuffer::OP_RSLT_OK);
+    target = std::move(source);
+    char out[4] = {};
+    ASSERT_EQ(target.GetData(4, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 4), "abcd");
+
+    ASSERT_EQ(source.GetCumulatedLen(), 0u);
+    EXPECT_EQ(source.GetCapacity(), 0u);
+    EXPECT_EQ(source.PeekData(1, out), cumbuffer::OP_RSLT_NO_DATA);
+}
+
+//-----------------------------------------------------------------------------
+// std::vector throws std::length_error (not std::bad_alloc) above max_size().
+// It must be reported as an error code, not escape as an exception.
+TEST(Regression, HugeInitReturnsAllocFailedInsteadOfThrowing) {
+    const size_t huge = std::numeric_limits<size_t>::max();
+    CumBuffer buffer;
+    EXPECT_NO_THROW(EXPECT_EQ(buffer.Init(huge), cumbuffer::OP_RSLT_ALLOC_FAILED));
+    EXPECT_NO_THROW(EXPECT_EQ(buffer.InitAutoGrowing(huge), cumbuffer::OP_RSLT_ALLOC_FAILED));
+}
+
+TEST(Regression, HugeIncreaseReturnsFalseInsteadOfThrowing) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = "abcd";
+    ASSERT_EQ(buffer.Append(4, input), cumbuffer::OP_RSLT_OK);
+    EXPECT_NO_THROW(EXPECT_FALSE(
+        buffer.IncreaseBufferAndCopyExisting(std::numeric_limits<size_t>::max())));
+    EXPECT_EQ(buffer.GetCapacity(), 8u);
+    char out[4] = {};
+    ASSERT_EQ(buffer.PeekData(4, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 4), "abcd");
+}
+
+//-----------------------------------------------------------------------------
+// An auto growing buffer must accept data larger than its current capacity,
+// doubling as many times as needed.
+TEST(Regression, AutoGrowAppendLargerThanCapacityIntoEmptyBuffer) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(10), cumbuffer::OP_RSLT_OK);
+    auto input = MakeBytes(11, 1);
+    ASSERT_EQ(buffer.Append(input.size(), input.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCapacity(), 20u);
+    ExpectBufferEquals(buffer, std::deque<char>(input.begin(), input.end()));
+}
+
+TEST(Regression, AutoGrowAppendDoublesUntilDataFits) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(10), cumbuffer::OP_RSLT_OK);
+    char first[] = "abc";
+    ASSERT_EQ(buffer.Append(3, first), cumbuffer::OP_RSLT_OK);
+    auto second = MakeBytes(100, 2);
+    ASSERT_EQ(buffer.Append(second.size(), second.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCapacity(), 160u); // 10 -> 20 -> 40 -> 80 -> 160
+    std::deque<char> expected(first, first + 3);
+    expected.insert(expected.end(), second.begin(), second.end());
+    ExpectBufferEquals(buffer, expected);
+}
+
+TEST(Regression, AutoGrowAppendLargerThanCapacityAtEveryCursorPosition) {
+    constexpr size_t kCapacity = 8;
+    for (size_t shift = 0; shift <= kCapacity; ++shift) {
+        for (size_t unread = 0; unread <= kCapacity; ++unread) {
+            for (size_t len = kCapacity + 1; len <= kCapacity * 5; ++len) {
+                CumBuffer buffer;
+                ASSERT_EQ(buffer.InitAutoGrowing(kCapacity), cumbuffer::OP_RSLT_OK);
+                auto skipped = MakeBytes(shift, 3);
+                auto first = MakeBytes(unread, 4);
+                auto second = MakeBytes(len, 5);
+                if (shift) {
+                    ASSERT_EQ(buffer.Append(shift, skipped.data()), cumbuffer::OP_RSLT_OK);
+                    ASSERT_EQ(buffer.ConsumeData(shift), cumbuffer::OP_RSLT_OK);
+                }
+                ASSERT_EQ(buffer.Append(unread, first.data()), cumbuffer::OP_RSLT_OK);
+                ASSERT_EQ(buffer.Append(len, second.data()), cumbuffer::OP_RSLT_OK)
+                    << "shift=" << shift << " unread=" << unread << " len=" << len;
+                std::deque<char> expected(first.begin(), first.end());
+                expected.insert(expected.end(), second.begin(), second.end());
+                ExpectBufferEquals(buffer, expected);
+            }
+        }
+    }
+}
+
+TEST(Regression, AutoGrowAppendWithOverflowingLengthLeavesBufferUnchanged) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(8), cumbuffer::OP_RSLT_OK);
+    char input[] = "abcd";
+    ASSERT_EQ(buffer.Append(4, input), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.Append(std::numeric_limits<size_t>::max(), input),
+              cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.GetCapacity(), 8u);
+    ExpectBufferEquals(buffer, std::deque<char>(input, input + 4));
+}
