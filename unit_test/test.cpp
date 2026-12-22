@@ -1,5 +1,27 @@
-#include "CumBuffer.h"
+#include "../CumBuffer.h"
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <cstring>
+#include <deque>
+#include <random>
+#include <string>
+#include <vector>
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+int main(int argc, char* argv[])
+{
+    ::testing::InitGoogleTest(&argc, argv);
+    //::testing::GTEST_FLAG(filter) = "Basic.IncreaseData";
+    //::testing::GTEST_FLAG(filter) = "Basic.LinearFreeSpaceBoundaryCase";
+    //::testing::GTEST_FLAG(filter) = "Basic.Calculations";
+    //::testing::GTEST_FLAG(filter) = "Basic.DirectWriteGet";
+    //::testing::GTEST_FLAG(filter) = "Exceptional.BufferFull";
+    //::testing::GTEST_FLAG(filter) = "AutoGrowingBuffer.AutoGrow4";
+    // ::testing::GTEST_FLAG(filter) = "IncreaseBufferAndCopy.CopyData";
+    return RUN_ALL_TESTS();
+}
 
 //-----------------------------------------------------------------------------
 TEST(Basic, AppendAndGet) 
@@ -819,19 +841,522 @@ TEST(IncreaseBufferAndCopy, CopyData) {
     EXPECT_EQ  (buffering.GetCumulatedLen(),   0);
 }
 
-//-----------------------------------------------------------------------------
-//-----------------------------------------------------------------------------
-//-----------------------------------------------------------------------------
-int main(int argc, char* argv[])
-{
-    ::testing::InitGoogleTest(&argc, argv);
-    //::testing::GTEST_FLAG(filter) = "Basic.IncreaseData";
-    //::testing::GTEST_FLAG(filter) = "Basic.LinearFreeSpaceBoundaryCase";
-    //::testing::GTEST_FLAG(filter) = "Basic.Calculations";
-    //::testing::GTEST_FLAG(filter) = "Basic.DirectWriteGet";
-    //::testing::GTEST_FLAG(filter) = "Exceptional.BufferFull";
-    //::testing::GTEST_FLAG(filter) = "AutoGrowingBuffer.AutoGrow4";
-    // ::testing::GTEST_FLAG(filter) = "IncreaseBufferAndCopy.CopyData";
-    return RUN_ALL_TESTS();
+
+
+// -----------------------------------------------------------------------------
+// Additional edge-case and invariant tests.
+// These tests intentionally cover binary data (including '\0'), exact boundary
+// transitions, invalid arguments, repeated initialization, and model-based
+// randomized operation sequences.
+
+std::vector<char> MakeBytes(size_t len, unsigned seed = 0) {
+    std::vector<char> bytes(len);
+    for (size_t i = 0; i < len; ++i) {
+        // Include zero and high-bit bytes; do not rely on C-string semantics.
+        bytes[i] = static_cast<char>((i * 37u + seed * 19u) & 0xffu);
+    }
+    return bytes;
+}
+
+void ExpectBufferEquals(CumBuffer& buffer, const std::deque<char>& expected) {
+    EXPECT_EQ(buffer.GetCumulatedLen(), expected.size());
+    if (expected.empty()) return;
+
+    std::vector<char> actual(expected.size());
+    ASSERT_EQ(buffer.PeekData(actual.size(), actual.data()), cumbuffer::OP_RSLT_OK);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(static_cast<unsigned char>(actual[i]),
+                  static_cast<unsigned char>(expected[i])) << "byte index=" << i;
+    }
+}
+
+
+TEST(EdgeCases, InitRejectsZeroAndCanRecover) {
+    CumBuffer buffer;
+    EXPECT_EQ(buffer.Init(0), cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.GetCapacity(), 0u);
+    EXPECT_EQ(buffer.Init(1), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCapacity(), 1u);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+}
+
+TEST(EdgeCases, ReinitializeDiscardsOldDataAndResetsCursors) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char first[] = {'a', 'b', 'c'};
+    ASSERT_EQ(buffer.Append(sizeof(first), first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(2), cumbuffer::OP_RSLT_OK);
+
+    ASSERT_EQ(buffer.Init(5), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCapacity(), 5u);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+    EXPECT_EQ(buffer.GetCurReadPos(), 0u);
+    EXPECT_EQ(buffer.GetCurWritePos(), 0u);
+    EXPECT_EQ(buffer.GetTotalFreeSpace(), 5u);
+    EXPECT_EQ(buffer.GetLinearFreeSpace(), 5u);
+    EXPECT_EQ(buffer.GetData(1, first), cumbuffer::OP_RSLT_NO_DATA);
+}
+
+TEST(EdgeCases, ResetEmptyAndNonEmptyBufferRepeatedly) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(7), cumbuffer::OP_RSLT_OK);
+    buffer.ReSet();
+    EXPECT_EQ(buffer.GetCurReadPos(), 0u);
+    EXPECT_EQ(buffer.GetCurWritePos(), 0u);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+
+    char input[] = {'x', '\0', 'y', 'z'};
+    ASSERT_EQ(buffer.Append(sizeof(input), input), cumbuffer::OP_RSLT_OK);
+    buffer.ReSet();
+    EXPECT_EQ(buffer.GetCurReadPos(), 0u);
+    EXPECT_EQ(buffer.GetCurWritePos(), 0u);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+    EXPECT_EQ(buffer.GetData(1, input), cumbuffer::OP_RSLT_NO_DATA);
+}
+
+TEST(EdgeCases, CapacityOneExactFillDrainAndRefill) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(1), cumbuffer::OP_RSLT_OK);
+    char a = 'a';
+    char b = 'b';
+    char out = 0;
+    EXPECT_EQ(buffer.Append(1, &a), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.Append(1, &b), cumbuffer::OP_RSLT_BUFFER_FULL);
+    EXPECT_EQ(buffer.GetData(1, &out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(out, 'a');
+    EXPECT_EQ(buffer.Append(1, &b), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetData(1, &out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(out, 'b');
+}
+
+TEST(EdgeCases, ExactCapacityAndOneByteOverCapacity) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    auto exact = MakeBytes(8, 3);
+    auto too_large = MakeBytes(9, 4);
+    EXPECT_EQ(buffer.Append(exact.size(), exact.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 8u);
+    EXPECT_EQ(buffer.Append(too_large.size(), too_large.data()), cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 8u);
+    std::vector<char> out(8);
+    ASSERT_EQ(buffer.GetData(out.size(), out.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(out, exact);
+}
+
+TEST(EdgeCases, ZeroLengthOperationsDoNotChangeState) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(4), cumbuffer::OP_RSLT_OK);
+    char byte = 'q';
+    EXPECT_EQ(buffer.Append(0, nullptr), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.PeekData(0, &byte), cumbuffer::OP_RSLT_NO_DATA);
+    EXPECT_EQ(buffer.ConsumeData(0), cumbuffer::OP_RSLT_NO_DATA);
+    EXPECT_EQ(buffer.GetData(0, &byte), cumbuffer::OP_RSLT_NO_DATA);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+
+    ASSERT_EQ(buffer.Append(1, &byte), cumbuffer::OP_RSLT_OK);
+    const auto read_before = buffer.GetCurReadPos();
+    const auto write_before = buffer.GetCurWritePos();
+    EXPECT_EQ(buffer.Append(0, nullptr), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.PeekData(0, &byte), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.ConsumeData(0), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetData(0, &byte), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCurReadPos(), read_before);
+    EXPECT_EQ(buffer.GetCurWritePos(), write_before);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 1u);
+}
+
+TEST(EdgeCases, NullPointersAreRejectedWithoutChangingData) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(4), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b'};
+    ASSERT_EQ(buffer.Append(2, input), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.Append(1, nullptr), cumbuffer::OP_RSLT_INVALID_USAGE);
+    EXPECT_EQ(buffer.PeekData(1, nullptr), cumbuffer::OP_RSLT_INVALID_USAGE);
+    EXPECT_EQ(buffer.GetData(1, nullptr), cumbuffer::OP_RSLT_INVALID_USAGE);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 2u);
+    char out[2] = {};
+    ASSERT_EQ(buffer.PeekData(2, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(out[0], 'a');
+    EXPECT_EQ(out[1], 'b');
+}
+
+TEST(EdgeCases, FailedReadAndPeekLeaveCursorsAndContentsUnchanged) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(6), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c'};
+    ASSERT_EQ(buffer.Append(3, input), cumbuffer::OP_RSLT_OK);
+    const auto r = buffer.GetCurReadPos();
+    const auto w = buffer.GetCurWritePos();
+    char out[4] = {};
+    EXPECT_EQ(buffer.PeekData(4, out), cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.GetData(4, out), cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_INVALID_LEN);
+    EXPECT_EQ(buffer.GetCurReadPos(), r);
+    EXPECT_EQ(buffer.GetCurWritePos(), w);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 3u);
+    ASSERT_EQ(buffer.GetData(3, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, out + 3), "abc");
+}
+
+TEST(EdgeCases, BinaryPayloadRoundTripsIncludingNullAndHighBitBytes) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(32), cumbuffer::OP_RSLT_OK);
+    const auto input = MakeBytes(32, 11);
+    ASSERT_EQ(buffer.Append(input.size(), const_cast<char*>(input.data())), cumbuffer::OP_RSLT_OK);
+    std::vector<char> peeked(input.size());
+    ASSERT_EQ(buffer.PeekData(peeked.size(), peeked.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(peeked, input);
+    std::vector<char> output(input.size());
+    ASSERT_EQ(buffer.GetData(output.size(), output.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(output, input);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+}
+
+TEST(EdgeCases, WrapAtEveryPossibleSingleByteBoundary) {
+    for (size_t capacity = 2; capacity <= 17; ++capacity) {
+        for (size_t prefix = 1; prefix < capacity; ++prefix) {
+            CumBuffer buffer;
+            ASSERT_EQ(buffer.Init(capacity), cumbuffer::OP_RSLT_OK);
+            auto first = MakeBytes(prefix, static_cast<unsigned>(capacity + prefix));
+            ASSERT_EQ(buffer.Append(first.size(), first.data()), cumbuffer::OP_RSLT_OK);
+            ASSERT_EQ(buffer.ConsumeData(prefix), cumbuffer::OP_RSLT_OK);
+
+            const size_t tail = capacity - prefix;
+            const size_t wrap_len = std::min(prefix, capacity - tail);
+            if (wrap_len == 0) continue;
+            auto second = MakeBytes(wrap_len, static_cast<unsigned>(prefix));
+            ASSERT_EQ(buffer.Append(second.size(), second.data()), cumbuffer::OP_RSLT_OK);
+            std::deque<char> expected(second.begin(), second.end());
+            ExpectBufferEquals(buffer, expected);
+        }
+    }
+}
+
+TEST(EdgeCases, PeekDoesNotConsumeAndRepeatedPeekIsStable) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(5), cumbuffer::OP_RSLT_OK);
+    char input[] = {'1', '2', '3', '4'};
+    ASSERT_EQ(buffer.Append(4, input), cumbuffer::OP_RSLT_OK);
+    char first[4] = {};
+    char second[4] = {};
+    ASSERT_EQ(buffer.PeekData(4, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.PeekData(4, second), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(first, 4), "1234");
+    EXPECT_EQ(std::string(second, 4), "1234");
+    EXPECT_EQ(buffer.GetCurReadPos(), 0u);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 4u);
+}
+
+TEST(EdgeCases, ConsumeInSeveralChunksAcrossWrap) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(7), cumbuffer::OP_RSLT_OK);
+    char first[] = {'a', 'b', 'c', 'd', 'e'};
+    ASSERT_EQ(buffer.Append(5, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+    char second[] = {'f', 'g', 'h', 'i', 'j'};
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    char out[6] = {};
+    ASSERT_EQ(buffer.PeekData(6, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 6), "efghij");
+    ASSERT_EQ(buffer.ConsumeData(1), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.GetData(5, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 5), "fghij");
+    EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+}
+
+TEST(EdgeCases, AppendAfterReadCursorReachesCapacity) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(5), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c', 'd', 'e'};
+    ASSERT_EQ(buffer.Append(5, input), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(5), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.GetCurReadPos(), 5u);
+    EXPECT_EQ(buffer.GetCurWritePos(), 5u);
+    char next[] = {'x', 'y'};
+    ASSERT_EQ(buffer.Append(2, next), cumbuffer::OP_RSLT_OK);
+    char out[2] = {};
+    ASSERT_EQ(buffer.GetData(2, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 2), "xy");
+}
+
+TEST(EdgeCases, DirectWritePointerAndIncreaseDataAtExactEnd) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(4), cumbuffer::OP_RSLT_OK);
+    char* ptr = buffer.GetLinearAppendPtr();
+    ASSERT_NE(ptr, nullptr);
+    std::memcpy(ptr, "abcd", 4);
+    buffer.IncreaseData(4);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 4u);
+    EXPECT_EQ(buffer.GetCurWritePos(), 4u);
+    EXPECT_EQ(buffer.GetLinearFreeSpace(), 0u);
+    char out[4] = {};
+    ASSERT_EQ(buffer.GetData(4, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 4), "abcd");
+}
+
+TEST(EdgeCases, DirectWriteWrapAfterConsume) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(6), cumbuffer::OP_RSLT_OK);
+    char first[] = {'a', 'b', 'c', 'd'};
+    ASSERT_EQ(buffer.Append(4, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(3), cumbuffer::OP_RSLT_OK);
+    char* ptr = buffer.GetLinearAppendPtr();
+    ASSERT_NE(ptr, nullptr);
+    ASSERT_GE(buffer.GetLinearFreeSpace(), 2u);
+    std::memcpy(ptr, "XY", 2);
+    buffer.IncreaseData(2);
+    char out[3] = {};
+    ASSERT_EQ(buffer.GetData(3, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 3), "dXY");
+}
+
+TEST(EdgeCases, IncreaseBufferRejectsSmallerAndZeroCapacity) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c'};
+    ASSERT_EQ(buffer.Append(3, input), cumbuffer::OP_RSLT_OK);
+    EXPECT_FALSE(buffer.IncreaseBufferAndCopyExisting(7));
+    EXPECT_FALSE(buffer.IncreaseBufferAndCopyExisting(0));
+    EXPECT_EQ(buffer.GetCapacity(), 8u);
+    char out[3] = {};
+    ASSERT_EQ(buffer.GetData(3, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 3), "abc");
+}
+
+TEST(EdgeCases, AutoGrowFromEmptyAndRepeatedGrowth) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(2), cumbuffer::OP_RSLT_OK);
+    std::string expected;
+    for (size_t i = 0; i < 1000; ++i) {
+        char chunk[2] = {static_cast<char>('a' + (i % 26)),
+                         static_cast<char>('A' + (i % 26))};
+        ASSERT_EQ(buffer.Append(2, chunk), cumbuffer::OP_RSLT_OK);
+        expected.append(chunk, 2);
+    }
+    EXPECT_GE(buffer.GetCapacity(), expected.size());
+    std::vector<char> output(expected.size());
+    ASSERT_EQ(buffer.GetData(output.size(), output.data()), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(output.begin(), output.end()), expected);
+}
+
+TEST(EdgeCases, AutoGrowAfterWrappedReadWritePositions) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(8), cumbuffer::OP_RSLT_OK);
+    char first[] = {'0', '1', '2', '3', '4', '5'};
+    ASSERT_EQ(buffer.Append(6, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+    char second[] = {'6', '7', '8', '9', 'A'};
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+    char third[] = {'B', 'C', 'D', 'E', 'F', 'G'};
+    ASSERT_EQ(buffer.Append(6, third), cumbuffer::OP_RSLT_OK);
+    char out[13] = {};
+    ASSERT_EQ(buffer.PeekData(13, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 13), "456789ABCDEFG");
+}
+
+TEST(EdgeCases, AutoGrowDoesNotChangeFixedBufferModeAfterReinit) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.InitAutoGrowing(4), cumbuffer::OP_RSLT_OK);
+    char first[] = {'a', 'b', 'c', 'd'};
+    ASSERT_EQ(buffer.Append(4, first), cumbuffer::OP_RSLT_OK);
+    char extra = 'e';
+    ASSERT_EQ(buffer.Append(1, &extra), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.Init(4), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.Append(4, first), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(buffer.Append(1, &extra), cumbuffer::OP_RSLT_BUFFER_FULL);
+}
+
+TEST(EdgeCases, AppendInputMayAliasUnreadBufferRegion) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c', 'd'};
+    ASSERT_EQ(buffer.Append(4, input), cumbuffer::OP_RSLT_OK);
+    char* unread = buffer.GetUnReadDataPtr();
+    ASSERT_NE(unread, nullptr);
+    // Self-append from the current unread region must not corrupt source bytes.
+    EXPECT_EQ(buffer.Append(2, unread), cumbuffer::OP_RSLT_OK);
+    char out[6] = {};
+    ASSERT_EQ(buffer.PeekData(6, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 6), "abcdab");
+}
+
+TEST(EdgeCases, ExhaustiveAppendConsumeAgainstDequeForSmallCapacities) {
+    for (size_t capacity = 1; capacity <= 12; ++capacity) {
+        for (size_t initial = 0; initial <= capacity; ++initial) {
+            for (size_t consume = 0; consume <= initial; ++consume) {
+                CumBuffer buffer;
+                ASSERT_EQ(buffer.Init(capacity), cumbuffer::OP_RSLT_OK);
+                std::deque<char> expected;
+                auto first = MakeBytes(initial, static_cast<unsigned>(capacity + initial));
+                if (initial) {
+                    ASSERT_EQ(buffer.Append(initial, first.data()), cumbuffer::OP_RSLT_OK);
+                    expected.insert(expected.end(), first.begin(), first.end());
+                }
+                if (consume) {
+                    ASSERT_EQ(buffer.ConsumeData(consume), cumbuffer::OP_RSLT_OK);
+                    for (size_t i = 0; i < consume; ++i) expected.pop_front();
+                }
+                const size_t remaining_space = capacity - expected.size();
+                const size_t append_len = std::min(remaining_space, capacity - consume);
+                auto second = MakeBytes(append_len, static_cast<unsigned>(consume + 9));
+                if (append_len) {
+                    EXPECT_EQ(buffer.Append(append_len, second.data()), cumbuffer::OP_RSLT_OK);
+                    expected.insert(expected.end(), second.begin(), second.end());
+                }
+                ExpectBufferEquals(buffer, expected);
+                std::vector<char> out(expected.size());
+                if (!expected.empty()) {
+                    ASSERT_EQ(buffer.GetData(out.size(), out.data()), cumbuffer::OP_RSLT_OK);
+                    EXPECT_EQ(out.size(), expected.size());
+                    for (size_t i = 0; i < out.size(); ++i)
+                        EXPECT_EQ(static_cast<unsigned char>(out[i]),
+                                  static_cast<unsigned char>(expected[i]));
+                }
+                EXPECT_EQ(buffer.GetCumulatedLen(), 0u);
+            }
+        }
+    }
+}
+
+TEST(EdgeCases, DeterministicRandomOperationsMatchReferenceQueue) {
+    constexpr unsigned kSeed = 0x5eed1234u;
+    std::mt19937 rng(kSeed);
+    for (size_t capacity = 1; capacity <= 32; ++capacity) {
+        CumBuffer buffer;
+        ASSERT_EQ(buffer.Init(capacity), cumbuffer::OP_RSLT_OK);
+        std::deque<char> expected;
+
+        for (size_t step = 0; step < 3000; ++step) {
+            const unsigned operation = rng() % 4;
+            if (operation <= 1) {
+                const size_t len = 1 + (rng() % capacity);
+                auto input = MakeBytes(len, static_cast<unsigned>(rng()));
+                const bool fits = expected.size() + len <= capacity;
+                const auto result = buffer.Append(len, input.data());
+                EXPECT_EQ(result, fits ? cumbuffer::OP_RSLT_OK : cumbuffer::OP_RSLT_BUFFER_FULL)
+                    << "seed=" << kSeed << " capacity=" << capacity << " step=" << step;
+                if (fits) expected.insert(expected.end(), input.begin(), input.end());
+            } else if (operation == 2) {
+                const size_t len = expected.empty() ? 0 : (rng() % (expected.size() + 1));
+                if (expected.empty()) {
+                    EXPECT_EQ(buffer.ConsumeData(len), cumbuffer::OP_RSLT_NO_DATA);
+                } else {
+                    EXPECT_EQ(buffer.ConsumeData(len), cumbuffer::OP_RSLT_OK);
+                    for (size_t i = 0; i < len; ++i) expected.pop_front();
+                }
+            } else {
+                const size_t len = expected.empty() ? 1 : (rng() % (expected.size() + 1));
+                std::vector<char> output(len ? len : 1, static_cast<char>(0x55));
+                if (expected.empty()) {
+                    EXPECT_EQ(buffer.PeekData(len, output.data()), cumbuffer::OP_RSLT_NO_DATA);
+                } else {
+                    ASSERT_EQ(buffer.PeekData(len, output.data()), cumbuffer::OP_RSLT_OK)
+                        << "seed=" << kSeed << " capacity=" << capacity << " step=" << step;
+                    for (size_t i = 0; i < len; ++i)
+                        EXPECT_EQ(static_cast<unsigned char>(output[i]),
+                                  static_cast<unsigned char>(expected[i]));
+                }
+            }
+            EXPECT_EQ(buffer.GetCumulatedLen(), expected.size());
+            EXPECT_EQ(buffer.GetTotalFreeSpace(), capacity - expected.size());
+            ExpectBufferEquals(buffer, expected);
+        }
+    }
+}
+
+TEST(EdgeCases, LargePayloadAndManyWrapCycles) {
+    constexpr size_t kCapacity = 257;
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(kCapacity), cumbuffer::OP_RSLT_OK);
+    std::deque<char> expected;
+    for (size_t round = 0; round < 500; ++round) {
+        const size_t pre_consume = std::min(expected.size(), (round * 31) % 83);
+        if (pre_consume) {
+            ASSERT_EQ(buffer.ConsumeData(pre_consume), cumbuffer::OP_RSLT_OK);
+            for (size_t i = 0; i < pre_consume; ++i) expected.pop_front();
+        }
+
+        const size_t len = 1 + (round * 73) % 127;
+        auto input = MakeBytes(len, static_cast<unsigned>(round));
+        ASSERT_LE(expected.size() + len, kCapacity);
+        ASSERT_EQ(buffer.Append(len, input.data()), cumbuffer::OP_RSLT_OK);
+        expected.insert(expected.end(), input.begin(), input.end());
+
+        const size_t consume = std::min(expected.size(), (round * 29) % 91);
+        if (consume) {
+            ASSERT_EQ(buffer.ConsumeData(consume), cumbuffer::OP_RSLT_OK);
+            for (size_t i = 0; i < consume; ++i) expected.pop_front();
+        }
+        ExpectBufferEquals(buffer, expected);
+    }
+}
+
+TEST(EdgeCases, IncreaseBufferLinearizesWrappedUnreadData) {
+    // Contract: growing the allocation must preserve the logical unread byte
+    // sequence, even when that sequence currently spans the old ring boundary.
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char first[] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    ASSERT_EQ(buffer.Append(6, first), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(5), cumbuffer::OP_RSLT_OK);
+    char second[] = {'g', 'h', 'i', 'j', 'k'};
+    ASSERT_EQ(buffer.Append(5, second), cumbuffer::OP_RSLT_OK);
+
+    ASSERT_EQ(buffer.IncreaseBufferAndCopyExisting(16), true);
+    char out[6] = {};
+    ASSERT_EQ(buffer.PeekData(6, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 6), "fghijk");
+    EXPECT_EQ(buffer.GetCumulatedLen(), 6u);
+}
+
+TEST(EdgeCases, AppendAliasedSourceWhenDestinationWraps) {
+    // The first wrapped write must not overwrite bytes that the second write
+    // still needs to read from the caller's aliased source range.
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char initial[] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    ASSERT_EQ(buffer.Append(6, initial), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+
+    char* free_tail = buffer.GetLinearAppendPtr();
+    ASSERT_NE(free_tail, nullptr);
+    std::memcpy(free_tail, "gh", 2); // prepare adjacent bytes without committing them
+
+    char* aliased_source = buffer.GetUnReadDataPtr(); // contiguous bytes are "efgh"
+    ASSERT_NE(aliased_source, nullptr);
+    ASSERT_EQ(buffer.Append(4, aliased_source), cumbuffer::OP_RSLT_OK);
+
+    char out[6] = {};
+    ASSERT_EQ(buffer.PeekData(6, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 6), "efefgh");
+}
+
+TEST(EdgeCases, UnreadDataPointerStartsAtLogicalReadCursor) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    ASSERT_EQ(buffer.Append(6, input), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(4), cumbuffer::OP_RSLT_OK);
+    const char* unread = buffer.GetUnReadDataPtr();
+    ASSERT_NE(unread, nullptr);
+    EXPECT_EQ(*unread, 'e');
+    EXPECT_EQ(buffer.GetLinearFreeSpace(), 2u);
+}
+
+TEST(EdgeCases, GrowToSameCapacityPreservesAllState) {
+    CumBuffer buffer;
+    ASSERT_EQ(buffer.Init(8), cumbuffer::OP_RSLT_OK);
+    char input[] = {'a', 'b', 'c', 'd'};
+    ASSERT_EQ(buffer.Append(4, input), cumbuffer::OP_RSLT_OK);
+    ASSERT_EQ(buffer.ConsumeData(2), cumbuffer::OP_RSLT_OK);
+    const auto read_before = buffer.GetCurReadPos();
+    const auto write_before = buffer.GetCurWritePos();
+    ASSERT_EQ(buffer.IncreaseBufferAndCopyExisting(8), true);
+    EXPECT_EQ(buffer.GetCurReadPos(), read_before);
+    EXPECT_EQ(buffer.GetCurWritePos(), write_before);
+    EXPECT_EQ(buffer.GetCumulatedLen(), 2u);
+    char out[2] = {};
+    ASSERT_EQ(buffer.PeekData(2, out), cumbuffer::OP_RSLT_OK);
+    EXPECT_EQ(std::string(out, 2), "cd");
 }
 
