@@ -20,8 +20,8 @@
  SOFTWARE.
  *****************************************************************************/
 
-// Circular CumBuffer. Storage is managed by std::vector, while the original
-// read/write cursor and return-code semantics are retained for compatibility.
+// NO THREAD SAFETY HERE !!! 
+
 #ifndef CUMBUFFER_HPP
 #define CUMBUFFER_HPP
 
