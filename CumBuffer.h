@@ -409,7 +409,7 @@ private:
 
     //-------------------------------------------------------------------------
     cumbuffer::OP_RESULT GrowAndAppend(char* data, size_t len, bool normalize) {
-        const size_t max_size = std::numeric_limits<size_t>::max();
+        const size_t max_size = SIZE_MAX;
         if (len > max_size - cumulated_len_ || buffer_len_ > max_size / 2) {
             err_msg_ = "invalid length";
             return cumbuffer::OP_RSLT_INVALID_LEN;
